@@ -6,6 +6,11 @@ on:
   push:
     branches:
       - develop
+  # Weekly build of develop, so that drift in base images, tool downloads, and newly published vulnerabilities shows
+  # up even when nothing is merged. GitHub only runs schedules from the default branch (develop) and checks out its
+  # latest commit. Times are UTC.
+  schedule:
+    - cron: '17 6 * * 1'
 
 # The job only reads the repository. Without this, GITHUB_TOKEN gets the repository's default permissions, which may
 # include write access.
@@ -14,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'push' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     env:
       # Pinned tool downloads. When bumping a version, update its digest from the publisher:
@@ -50,6 +55,10 @@ jobs:
           }
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             fetch "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
+          elif [ "${EVENT_NAME}" = "schedule" ]; then
+            # A scheduled build has no push to compare against. The push that put each script on develop was checked.
+            echo "Scheduled build, no previous commit to compare update scripts against."
+            echo "BASE_REF=HEAD" >> "${GITHUB_ENV}"
           elif [[ "${PUSH_BEFORE}" =~ ^0+$ ]]; then
             # A newly created branch has no previous commit, so there is nothing to compare against.
             echo "New branch, no previous commit to compare update scripts against."
