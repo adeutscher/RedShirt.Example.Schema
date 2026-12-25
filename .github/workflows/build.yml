@@ -29,6 +29,9 @@ jobs:
       GITLEAKS_SHA256: fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
       HADOLINT_VERSION: 2.15.1
       HADOLINT_SHA256: c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507
+      # Installed from nuget.org, which signs packages. Pin the version so builds do not change under us.
+      DOTNET_COVERAGE_VERSION: 18.12.0
+      REPORTGENERATOR_VERSION: 5.6.4
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -73,6 +76,14 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
+      - name: Install dotnet-coverage
+        run: |
+          dotnet tool install --global dotnet-coverage --version "${DOTNET_COVERAGE_VERSION}"
+          echo "${HOME}/.dotnet/tools" >> "${GITHUB_PATH}"
+
+      - name: Install ReportGenerator
+        run: dotnet tool install --global dotnet-reportgenerator-globaltool --version "${REPORTGENERATOR_VERSION}"
+
       - name: Install gitleaks
         run: |
           ./scripts/cicd/fetch-verified.sh \
@@ -97,5 +108,27 @@ jobs:
       - name: Scan (program)
         run: ./scripts/cicd/scan.sh
 
+      # -p runs test apps in parallel. Haven't seen the rogue exit 135 coverage crashes
+      # (https://github.com/microsoft/codecoverage/issues/253) on the GitHub runner in recent memory.
+      # Remove `-p` if this starts to become a problem.
       - name: Build and test
-        run: ./scripts/cicd/build.sh
+        run: ./scripts/cicd/build.sh -p
+
+      # Coverage and test results are still worth seeing when a test fails, so these two steps run whenever the
+      # tests got far enough to write coverage data. The report shows in the job summary on the run page, and the
+      # full HTML report is in the coverage artifact.
+      - name: Coverage report
+        if: ${{ !cancelled() && hashFiles('artifacts/ci/coverage.xml') != '' }}
+        run: ./scripts/cicd/github/report-coverage.sh
+
+      - name: Upload coverage and test results
+        if: ${{ !cancelled() && hashFiles('artifacts/ci/coverage.xml') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: |
+            artifacts/ci/coverage.xml
+            artifacts/ci/*.xunit.xml
+            artifacts/ci/coverage-report/
+          if-no-files-found: warn
+          retention-days: 14
