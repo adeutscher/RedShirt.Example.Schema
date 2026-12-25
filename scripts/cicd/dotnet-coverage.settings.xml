@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  dotnet-coverage settings for build.sh: which code the coverage data covers.
+
+  Filtering here, at collection time, gives every output format the same scope: the HTML report, Cobertura for
+  GitLab, and .coverage for Azure DevOps all count the same lines.
+
+  * Included: the repository's own assemblies, named after the solution's namespace.
+  * Excluded: test assemblies, third-party packages, and source-generated files (*.g.cs).
+
+  Each value is a regular expression, matched against the full path. The dots in the namespace are left unescaped
+  so that init-repo.sh, which matches the namespace as plain text, renames it. An unescaped dot matches any
+  character, which is close enough for a module name.
+-->
+<Configuration>
+  <CodeCoverage>
+    <ModulePaths>
+      <Include>
+        <ModulePath>.*[\\/]RedShirt.Example.Schema(\.[^\\/]+)?\.dll$</ModulePath>
+      </Include>
+      <Exclude>
+        <ModulePath>.*Tests\.dll$</ModulePath>
+      </Exclude>
+    </ModulePaths>
+    <Sources>
+      <Exclude>
+        <Source>.*\.g\.cs$</Source>
+      </Exclude>
+    </Sources>
+  </CodeCoverage>
+</Configuration>
