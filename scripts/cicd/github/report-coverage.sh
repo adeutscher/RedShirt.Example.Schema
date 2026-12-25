@@ -58,9 +58,16 @@ echo "==> reportgenerator $coverage_file -> $report_dir"
   "-reporttypes:Html;Cobertura;MarkdownSummaryGithub" \
   "-verbosity:Warning"
 
+# The free ReportGenerator fills sponsor-only rows, such as method coverage, with a link to
+# https://reportgenerator.io/pro instead of a value. Remove those rows from the summary.
+# grep exits 1 when it selects no lines, so only exit codes above 1 are errors.
+summary_file="$report_dir/SummaryGithub.md"
+grep -v -F "reportgenerator.io/pro" "$summary_file" > "$summary_file.tmp" || [[ $? -eq 1 ]]
+mv "$summary_file.tmp" "$summary_file"
+
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   echo "==> appending coverage summary to the GitHub job summary"
-  cat "$report_dir/SummaryGithub.md" >> "$GITHUB_STEP_SUMMARY"
+  cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
 fi
 
 echo "==> coverage report clean"
