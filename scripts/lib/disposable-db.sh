@@ -25,7 +25,8 @@ REVIEW_SCHEMA_NAME="${EXAMPLE_SCHEMA_NAME:-schema-review}"
 REVIEW_MIGRATION_USER="${REVIEW_MIGRATION_USER:-schema_migrator}"
 REVIEW_MIGRATION_PASSWORD="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
 
-# Holds the journal and checksum tables. Matches SchemaUpgrader.DefaultJournalSchema.
+# Holds the journal and checksum tables. A separate schema (SchemaUpgrader.SeparateJournalSchema), passed explicitly, so
+# that review runs exercise the journal grants that a deployed database uses.
 REVIEW_JOURNAL_SCHEMA="${REVIEW_SCHEMA_NAME}_changes"
 
 # =============================================================================
