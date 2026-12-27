@@ -10,7 +10,7 @@ public class SchemaUpgradeTests
     private const string Username = "test";
     private const string Password = "test";
 
-    /// <summary>The default journal schema for <see cref="DatabaseName" />.</summary>
+    /// <summary>The separate journal schema for <see cref="DatabaseName" />.</summary>
     private const string JournalSchema = "example_changes";
 
     /// <summary>The migration user's privileges on the journal schema, from the README (Database Users).</summary>
@@ -149,19 +149,50 @@ public class SchemaUpgradeTests
     ///     A MariaDB container with the application schema and, as an admin would set up, the journal schema. The test
     ///     user gets all privileges on both, as the container image gives it on the application schema.
     /// </summary>
-    private static MariaDbContainer BuildContainer()
+    /// <param name="withJournalSchema">False for only the application schema, as the template's default needs.</param>
+    private static MariaDbContainer BuildContainer(bool withJournalSchema = true)
     {
+        var builder = new MariaDbBuilder("mariadb:12.3.3")
+            .WithDatabase(DatabaseName)
+            .WithUsername(Username)
+            .WithPassword(Password);
+
+        if (!withJournalSchema)
+        {
+            return builder.Build();
+        }
+
         var setup = $"""
                      CREATE DATABASE `{JournalSchema}`;
                      GRANT ALL ON `{EscapeGrantWildcards(JournalSchema)}`.* TO '{Username}'@'%';
                      """;
 
-        return new MariaDbBuilder("mariadb:12.3.3")
-            .WithDatabase(DatabaseName)
-            .WithUsername(Username)
-            .WithPassword(Password)
+        return builder
             .WithResourceMapping(Encoding.UTF8.GetBytes(setup), "/docker-entrypoint-initdb.d/journal-schema.sql")
             .Build();
+    }
+
+    // Most tests run against a separate journal schema, which needs the most care: the move from the application
+    // schema, its grants, and the checks for a journal left behind. These wrappers default to it. Tests of the
+    // template's own default, which keeps the journal in the application schema, call SchemaUpgrader directly.
+
+    private static int Upgrade(string connectionString, Func<string, bool>? scriptFilter = null,
+        TimeSpan? lockTimeout = null, string journalSchema = JournalSchema, string? journalTable = null)
+    {
+        return SchemaUpgrader.Upgrade(connectionString, DatabaseName, scriptFilter, lockTimeout, journalSchema,
+            journalTable);
+    }
+
+    private static int DryRun(string connectionString, string journalSchema = JournalSchema,
+        string? journalTable = null)
+    {
+        return SchemaUpgrader.DryRun(connectionString, DatabaseName, journalSchema, journalTable);
+    }
+
+    private static IReadOnlyList<string> GetPendingScripts(string connectionString,
+        string journalSchema = JournalSchema, string? journalTable = null)
+    {
+        return SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName, journalSchema, journalTable);
     }
 
     [Fact]
@@ -173,11 +204,17 @@ public class SchemaUpgradeTests
     }
 
     [Fact]
-    public void DefaultJournalSchema_AddsSuffix_AndRejectsOverlongNames()
+    public void DefaultJournalSchema_IsApplicationSchema()
     {
-        Assert.Equal(JournalSchema, SchemaUpgrader.DefaultJournalSchema(DatabaseName));
-        Assert.Equal(64, SchemaUpgrader.DefaultJournalSchema(new string('x', 56)).Length);
-        Assert.Throws<ArgumentException>(() => SchemaUpgrader.DefaultJournalSchema(new string('x', 57)));
+        Assert.Equal(DatabaseName, SchemaUpgrader.DefaultJournalSchema(DatabaseName));
+    }
+
+    [Fact]
+    public void SeparateJournalSchema_AddsSuffix_AndRejectsOverlongNames()
+    {
+        Assert.Equal(JournalSchema, SchemaUpgrader.SeparateJournalSchema(DatabaseName));
+        Assert.Equal(64, SchemaUpgrader.SeparateJournalSchema(new string('x', 56)).Length);
+        Assert.Throws<ArgumentException>(() => SchemaUpgrader.SeparateJournalSchema(new string('x', 57)));
     }
 
     [Fact]
@@ -202,12 +239,12 @@ public class SchemaUpgradeTests
 
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         await AssertSchemaAsync(connectionString);
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         await AssertSchemaAsync(connectionString);
-        Assert.Empty(SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName));
+        Assert.Empty(GetPendingScripts(connectionString));
     }
 
     /// <summary>
@@ -224,19 +261,47 @@ public class SchemaUpgradeTests
 
         var connectionString = mariaDb.GetConnectionString();
 
-        var allScripts = SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName);
+        var allScripts = GetPendingScripts(connectionString);
         Assert.NotEmpty(allScripts);
         Assert.False(await JournalExistsAsync(connectionString));
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName));
+        Assert.Equal(0, DryRun(connectionString));
         Assert.False(await JournalExistsAsync(connectionString));
 
         var lastScript = allScripts[^1];
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, name => name != lastScript));
-        Assert.Equal([lastScript], SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString, name => name != lastScript));
+        Assert.Equal([lastScript], GetPendingScripts(connectionString));
 
+        Assert.Equal(0, Upgrade(connectionString));
+        Assert.Empty(GetPendingScripts(connectionString));
+        await AssertSchemaAsync(connectionString);
+    }
+
+    /// <summary>
+    ///     The template's default needs no second schema: a database with only the application schema upgrades, and the
+    ///     journal and checksum tables are kept beside the application's tables.
+    /// </summary>
+    [Fact(Timeout = 120_000)]
+    public async Task Upgrade_ByDefault_KeepsJournal_InApplicationSchema()
+    {
+        await using var mariaDb = BuildContainer(false);
+        await mariaDb.StartAsync(TestContext.Current.CancellationToken);
+        var connectionString = mariaDb.GetConnectionString();
+
+        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName));
+        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
         Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
         Assert.Empty(SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName));
-        await AssertSchemaAsync(connectionString);
+
+        foreach (var table in new[] {SchemaUpgrader.DefaultJournalTable, ScriptChecksums.TableName})
+        {
+            Assert.True(await TableExistsAsync(connectionString, DatabaseName, table), table);
+        }
+
+        Assert.True(await TableExistsAsync(connectionString, DatabaseName, "Customers"));
+        Assert.Equal(0, await ScalarAsync(connectionString,
+            $"""
+             SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{JournalSchema}'
+             """));
     }
 
     /// <summary>
@@ -254,10 +319,10 @@ public class SchemaUpgradeTests
             $"CREATE DATABASE `{journalSchema}`; GRANT ALL ON `{journalSchema}`.* TO '{Username}'@'%';");
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName, journalSchema));
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: journalSchema));
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: journalSchema));
-        Assert.Empty(SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName, journalSchema));
+        Assert.Equal(0, DryRun(connectionString, journalSchema));
+        Assert.Equal(0, Upgrade(connectionString, journalSchema: journalSchema));
+        Assert.Equal(0, Upgrade(connectionString, journalSchema: journalSchema));
+        Assert.Empty(GetPendingScripts(connectionString, journalSchema));
 
         foreach (var table in new[] {SchemaUpgrader.DefaultJournalTable, ScriptChecksums.TableName})
         {
@@ -282,16 +347,16 @@ public class SchemaUpgradeTests
         var connectionString = mariaDb.GetConnectionString();
 
         // The old layout.
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString, journalSchema: DatabaseName));
         var applied = await ScalarAsync(connectionString,
             $"SELECT COUNT(*) FROM `{DatabaseName}`.`{SchemaUpgrader.DefaultJournalTable}`");
 
         // A dry run reports from the journal where it is, and moves nothing.
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName));
+        Assert.Equal(0, DryRun(connectionString));
         Assert.True(await TableExistsAsync(connectionString, DatabaseName, SchemaUpgrader.DefaultJournalTable));
         Assert.False(await TableExistsAsync(connectionString, JournalSchema, SchemaUpgrader.DefaultJournalTable));
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
 
         foreach (var table in new[] {SchemaUpgrader.DefaultJournalTable, ScriptChecksums.TableName})
         {
@@ -302,7 +367,7 @@ public class SchemaUpgradeTests
         // Nothing ran again.
         Assert.Equal(applied,
             await ScalarAsync(connectionString, $"SELECT COUNT(*) FROM {Journal(SchemaUpgrader.DefaultJournalTable)}"));
-        Assert.Empty(SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName));
+        Assert.Empty(GetPendingScripts(connectionString));
         await AssertSchemaAsync(connectionString);
     }
 
@@ -317,11 +382,11 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         await ExecuteAsync(connectionString, $"DROP TABLE {Journal(ScriptChecksums.TableName)}");
 
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName));
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, DryRun(connectionString));
+        Assert.Equal(0, Upgrade(connectionString));
         await AssertSchemaAsync(connectionString);
     }
 
@@ -332,14 +397,14 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
 
         // Stands in for an applied script that was edited afterwards.
         await ExecuteAsync(connectionString,
             $"UPDATE {Journal(ScriptChecksums.TableName)} SET `Sha256` = REPEAT('0', 64)");
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(-1, DryRun(connectionString));
+        Assert.Equal(-1, Upgrade(connectionString));
     }
 
     [Fact(Timeout = 120_000)]
@@ -349,14 +414,14 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
 
         // Stands in for an applied script that was renamed or deleted.
         await ExecuteAsync(connectionString,
             $"INSERT INTO {Journal(SchemaUpgrader.DefaultJournalTable)} (`ScriptName`, `Applied`) VALUES ('Removed.sql', NOW())");
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(-1, DryRun(connectionString));
+        Assert.Equal(-1, Upgrade(connectionString));
     }
 
     [Fact(Timeout = 120_000)]
@@ -366,12 +431,12 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         await ExecuteAsync(connectionString,
             $"CREATE TABLE `{DatabaseName}`.`{SchemaUpgrader.DefaultJournalTable}` LIKE {Journal(SchemaUpgrader.DefaultJournalTable)}");
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(-1, DryRun(connectionString));
+        Assert.Equal(-1, Upgrade(connectionString));
     }
 
     [Fact(Timeout = 120_000)]
@@ -381,14 +446,15 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName, "missing"));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: "missing"));
+        Assert.Equal(-1, DryRun(connectionString, "missing"));
+        Assert.Equal(-1, Upgrade(connectionString, journalSchema: "missing"));
         Assert.False(await TableExistsAsync(connectionString, DatabaseName, "Customers"));
     }
 
     /// <summary>
-    ///     Pointing the journal schema back at the application schema after the journal was moved out would also start an
-    ///     empty journal. The checksums left in the default journal schema show that.
+    ///     A database journaled in a separate schema, then upgraded with the default (the application schema), for example
+    ///     because the journal schema setting was dropped, would also start an empty journal. The checksums left in the
+    ///     separate schema show that.
     /// </summary>
     [Fact(Timeout = 120_000)]
     public async Task Upgrade_Refuses_WhenJournalSchemaIsSwitchedBack()
@@ -397,10 +463,10 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName, DatabaseName));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: DatabaseName));
+        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName));
+        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
         Assert.False(await TableExistsAsync(connectionString, DatabaseName, SchemaUpgrader.DefaultJournalTable));
     }
 
@@ -417,15 +483,15 @@ public class SchemaUpgradeTests
         await mariaDb.StartAsync(TestContext.Current.CancellationToken);
         var connectionString = mariaDb.GetConnectionString();
 
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
 
-        Assert.Equal(-1, SchemaUpgrader.DryRun(connectionString, DatabaseName, journalTable: journalTable));
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalTable: journalTable));
+        Assert.Equal(-1, DryRun(connectionString, journalTable: journalTable));
+        Assert.Equal(-1, Upgrade(connectionString, journalTable: journalTable));
         Assert.False(await TableExistsAsync(connectionString, JournalSchema, journalTable));
 
         // Starting over is possible once the checksums are deleted on purpose.
         await ExecuteAsync(RootConnectionString(mariaDb), $"DELETE FROM {Journal(ScriptChecksums.TableName)}");
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName, journalTable: journalTable));
+        Assert.Equal(0, DryRun(connectionString, journalTable: journalTable));
     }
 
     [Fact(Timeout = 120_000)]
@@ -436,7 +502,7 @@ public class SchemaUpgradeTests
         var connectionString = mariaDb.GetConnectionString();
 
         var results = await Task.WhenAll(Enumerable.Range(0, 4)
-            .Select(_ => Task.Run(() => SchemaUpgrader.Upgrade(connectionString, DatabaseName))));
+            .Select(_ => Task.Run(() => Upgrade(connectionString))));
 
         Assert.All(results, result => Assert.Equal(0, result));
         Assert.Equal(
@@ -476,16 +542,16 @@ public class SchemaUpgradeTests
 
         // Start from the old layout, with the journal in the application schema, so that the move to the journal schema
         // is also done with only these privileges.
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: DatabaseName));
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName));
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString, journalSchema: DatabaseName));
+        Assert.Equal(0, DryRun(connectionString));
+        Assert.Equal(0, Upgrade(connectionString));
         Assert.False(await TableExistsAsync(connectionString, DatabaseName, SchemaUpgrader.DefaultJournalTable));
         await AssertSchemaAsync(connectionString);
 
         // Drop the checksums so that the second upgrade also backfills them. The migration user cannot delete from the
         // journal, so do it as root.
         await ExecuteAsync(rootConnectionString, $"DELETE FROM {Journal(ScriptChecksums.TableName)}");
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         await AssertSchemaAsync(connectionString);
 
         // The grant does not reach other schemas.
@@ -520,14 +586,14 @@ public class SchemaUpgradeTests
         var connectionString = mariaDb.GetConnectionString();
 
         // The old layout, under the custom name.
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalSchema: DatabaseName,
+        Assert.Equal(0, Upgrade(connectionString, journalSchema: DatabaseName,
             journalTable: journalTable));
         Assert.True(await TableExistsAsync(connectionString, DatabaseName, journalTable));
         Assert.False(await TableExistsAsync(connectionString, DatabaseName, SchemaUpgrader.DefaultJournalTable));
         var applied = await ScalarAsync(connectionString, $"SELECT COUNT(*) FROM `{DatabaseName}`.`{journalTable}`");
 
-        Assert.Equal(0, SchemaUpgrader.DryRun(connectionString, DatabaseName, journalTable: journalTable));
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName, journalTable: journalTable));
+        Assert.Equal(0, DryRun(connectionString, journalTable: journalTable));
+        Assert.Equal(0, Upgrade(connectionString, journalTable: journalTable));
 
         foreach (var table in new[] {journalTable, ScriptChecksums.TableName})
         {
@@ -537,7 +603,7 @@ public class SchemaUpgradeTests
 
         Assert.False(await TableExistsAsync(connectionString, JournalSchema, SchemaUpgrader.DefaultJournalTable));
         Assert.Equal(applied, await ScalarAsync(connectionString, $"SELECT COUNT(*) FROM {Journal(journalTable)}"));
-        Assert.Empty(SchemaUpgrader.GetPendingScripts(connectionString, DatabaseName, journalTable: journalTable));
+        Assert.Empty(GetPendingScripts(connectionString, journalTable: journalTable));
         Assert.True(await TableExistsAsync(connectionString, DatabaseName, "Customers"));
     }
 
@@ -557,11 +623,11 @@ public class SchemaUpgradeTests
             Assert.Equal(1L, Convert.ToInt64(await take.ExecuteScalarAsync(TestContext.Current.CancellationToken)));
         }
 
-        Assert.Equal(-1, SchemaUpgrader.Upgrade(connectionString, DatabaseName, lockTimeout: TimeSpan.FromSeconds(1)));
+        Assert.Equal(-1, Upgrade(connectionString, lockTimeout: TimeSpan.FromSeconds(1)));
         Assert.False(await JournalExistsAsync(connectionString));
 
         await other.CloseAsync();
-        Assert.Equal(0, SchemaUpgrader.Upgrade(connectionString, DatabaseName));
+        Assert.Equal(0, Upgrade(connectionString));
         Assert.Equal(1L, await ScalarAsync(connectionString, "SELECT IS_FREE_LOCK(@name)"));
     }
 }

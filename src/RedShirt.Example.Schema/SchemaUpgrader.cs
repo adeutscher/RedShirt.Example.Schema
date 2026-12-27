@@ -42,11 +42,11 @@ internal static class SchemaUpgrader
             .Build();
     }
 
-    private static string? DefaultJournalSchemaOrNull(string databaseName)
+    private static string? SeparateJournalSchemaOrNull(string databaseName)
     {
         try
         {
-            return DefaultJournalSchema(databaseName);
+            return SeparateJournalSchema(databaseName);
         }
         catch (ArgumentException)
         {
@@ -280,18 +280,28 @@ internal static class SchemaUpgrader
     }
 
     /// <summary>
-    ///     Default schema for the journal and checksum tables: the application schema's name with <c>_changes</c> added.
-    ///     Keeping them out of the application schema means that the application's user can be granted that whole schema
-    ///     without being able to change the journal.
+    ///     Default schema for the journal and checksum tables, used when no journal schema is set. The template keeps them
+    ///     in the application schema, so that a fresh database needs no second schema. An applied project that wants the
+    ///     protection of a separate schema by default returns <see cref="SeparateJournalSchema" /> here instead.
     /// </summary>
     public static string DefaultJournalSchema(string databaseName)
+    {
+        return databaseName;
+    }
+
+    /// <summary>
+    ///     Name for a separate journal schema: the application schema's name with <c>_changes</c> added. Keeping the
+    ///     journal and checksum tables out of the application schema means that the application's user can be granted
+    ///     that whole schema without being able to change the journal.
+    /// </summary>
+    public static string SeparateJournalSchema(string databaseName)
     {
         var name = $"{databaseName}_changes";
         // MariaDB/MySQL schema names are at most 64 characters.
         return name.Length <= 64
             ? name
             : throw new ArgumentException(
-                $"Default journal schema name {name} is longer than 64 characters. Set the journal schema explicitly.",
+                $"Journal schema name {name} is longer than 64 characters. Set the journal schema explicitly.",
                 nameof(databaseName));
     }
 
@@ -364,8 +374,8 @@ internal static class SchemaUpgrader
     ///     Checks for checksums of applied scripts while the journal is missing or empty. Checksums are only recorded for
     ///     applied scripts, so this means that the journal is somewhere else: its table was renamed, or the journal
     ///     schema setting no longer points at it. Upgrading would start an empty journal and run every script again.
-    ///     Looks in the journal schema, the application schema and the default journal schema. Returns the problem, or
-    ///     null. Does not change the database.
+    ///     Looks in the journal schema, the application schema and the <see cref="SeparateJournalSchema" /> name. Returns
+    ///     the problem, or null. Does not change the database.
     /// </summary>
     internal static string? FindOrphanedChecksums(UpgradeEngine engine, string connectionString, string databaseName,
         string journalSchema, string journalTable)
@@ -376,9 +386,9 @@ internal static class SchemaUpgrader
         }
 
         var schemas = new List<string> {journalSchema, databaseName};
-        if (DefaultJournalSchemaOrNull(databaseName) is { } defaultSchema)
+        if (SeparateJournalSchemaOrNull(databaseName) is { } separateSchema)
         {
-            schemas.Add(defaultSchema);
+            schemas.Add(separateSchema);
         }
 
         using var connection = new MySqlConnection(connectionString);

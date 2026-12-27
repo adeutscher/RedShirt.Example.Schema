@@ -90,8 +90,9 @@ var dryRun = args.Contains("--dry-run")
              || dryRunValue == "1"
              || string.Equals(dryRunValue, "true", StringComparison.OrdinalIgnoreCase);
 
-// The journal and checksum tables live in their own schema (by default the schema name with _changes added), so that
-// the application's user can be granted the whole application schema without being able to change them.
+// The journal and checksum tables live in the application schema unless a journal schema is set (see
+// SchemaUpgrader.DefaultJournalSchema). A separate one lets the application's user be granted the whole application
+// schema without being able to change them.
 var journalSchema = string.IsNullOrWhiteSpace(schemaJournalSchemaName)
     ? SchemaUpgrader.DefaultJournalSchema(schemaName)
     : schemaJournalSchemaName.Trim();

@@ -54,7 +54,13 @@ When initializing this template:
    edited. Later runs of `init-repo.sh` leave the seed script's name alone for the same reason. If you need to change
    the seed script before it has been applied anywhere, set `template_mode=1` again for that change.
 
-5. Once you have initialized this template, you will want to remove this [Template](#template) section from this README.
+5. Decide where the journal lives. The template keeps it in the application schema, so that a local database needs no
+   setup. A separate journal schema keeps the application's user away from the journal, and is better for a deployed
+   database. To make it the default, change `SchemaUpgrader.DefaultJournalSchema` to return
+   `SeparateJournalSchema(databaseName)`, then follow [Journal Schema](#journal-schema). To keep the template's default
+   and use a separate schema only where it is deployed, set `EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME` there instead.
+
+6. Once you have initialized this template, you will want to remove this [Template](#template) section from this README.
 
 ## File Organization and Maintenance
 
@@ -63,8 +69,8 @@ The DbUp library has the following behaviour:
 * It shall iterate through the `.sql` files in the `Scripts/` directory of the `RedShirt.Example.Schema` project, which
   represent incremental updates to the schema.
 * It shall consult a journal table (`Patches` by default, see `EXAMPLE_SCHEMA_JOURNAL_TABLE_NAME`) to verify `.sql`
-  files that have already been applied. The journal is kept in its own schema, `<name>_changes` by default (see
-  [Journal Schema](#journal-schema)).
+  files that have already been applied. The journal is kept in the application schema by default, or in a separate
+  schema when one is set (see [Journal Schema](#journal-schema)).
 
 In order to ensure that updates are executed in the intended order and to avoid one large directory, the following
 guidelines are strongly advised:
@@ -212,8 +218,9 @@ timestamp columns, renamed columns, unmapped types) are printed to stderr. Integ
 
 Instructions on how to apply schema updates.
 
-The target database and its journal schema must already exist before running `update.sh` or `local-update.sh`. These
-scripts apply schema patches to an existing database; they do not create either schema.
+The target database must already exist before running `update.sh` or `local-update.sh`, and so must a separate
+[journal schema](#journal-schema) if one is set. These scripts apply schema patches to an existing database. They do not
+create either schema.
 
 ### Dry Run
 
@@ -244,7 +251,9 @@ None of them should be `root` in a deployed database.
 | Application | The application services   | DML on the schema, no DDL, nothing on the journal |
 
 The upgrader does not create either schema, so it never needs global privileges. An admin creates the schema, its
-[journal schema](#journal-schema) and the two users once:
+[journal schema](#journal-schema) and the two users once. The setup below uses a separate journal schema, as a deployed
+database should. With the template's default, the journal is in `example`, so leave out `example_changes` and its
+grant. The migration user's grant on `example` already covers the journal there.
 
 ```sql
 CREATE DATABASE `example`;
@@ -279,7 +288,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `example`.* TO 'example_app'@'%';
   routines.
 * The schema-wide grant covers tables added by later scripts, with no grant needed per table.
 * Grant it nothing on the journal schema. A deleted `Patches` row would make a script run again, and a deleted
-  `PatchChecksums` row would let the next upgrade trust an edited script.
+  `PatchChecksums` row would let the next upgrade trust an edited script. This needs a separate journal schema. With
+  the journal in the application schema, the schema-wide grant covers the journal tables too.
 
 **All users**:
 
@@ -292,10 +302,16 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `example`.* TO 'example_app'@'%';
 
 ### Journal Schema
 
-The `Patches` journal and `PatchChecksums` tables live in their own schema, `<name>_changes` by default, so that the
-application's user can be granted the whole application schema without being able to change them. Set
-`EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME` to use another name. Setting it to the application schema's own name keeps the
-journal there, as before this was added, at the cost of the protection above.
+By default the `Patches` journal and `PatchChecksums` tables live in the application schema, so that a fresh database
+needs nothing more than that schema. Set `EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME` to keep them in a separate schema instead,
+conventionally `<name>_changes` (for example `example_changes`). A separate schema lets the application's user be
+granted the whole application schema without being able to change the journal, so it is the better choice for a
+deployed database. See [Database Users](#database-users) for its grants.
+
+**Changing the default**: `SchemaUpgrader.DefaultJournalSchema` decides where the journal goes when no journal schema is
+set. An applied project that wants a separate schema by default changes it to return
+`SeparateJournalSchema(databaseName)`, which gives `<name>_changes`. Existing databases are moved on their next upgrade,
+as described below, once an admin has created that schema.
 
 **Journal table name**: Set `EXAMPLE_SCHEMA_JOURNAL_TABLE_NAME` to call the journal table something other than
 `Patches`. The checksum table is always `PatchChecksums`, so the journal table cannot have that name. Choose the name
@@ -303,14 +319,15 @@ before the first upgrade. To rename an existing journal, rename the table by han
 upgrade, while no upgrade is running.
 
 **Missing journal**: If the journal is missing or empty but `PatchChecksums` has rows, in the journal schema, the
-application schema or the default `<name>_changes` schema, the upgrader refuses to run. Checksums are only recorded for
+application schema or `<name>_changes`, the upgrader refuses to run. Checksums are only recorded for
 applied scripts, so this means that the journal is somewhere else, for example because its table name or the journal
 schema setting changed. Without this check, the upgrader would start an empty journal and apply every script again.
 Point the settings back at the existing journal, or, to start over on purpose, delete the `PatchChecksums` rows first.
 
-**Existing databases**: Databases upgraded before this change have the journal tables in the application schema. Once
-an admin has created the journal schema and granted the migration user on it, the next upgrade moves the tables there
-with a single `RENAME TABLE` before doing anything else. A dry run reports the move without making it. The upgrader
+**Moving to a separate schema**: A database with the journal tables in the application schema, as the template's default
+leaves them, can move to a separate journal schema. Once an admin has created the journal schema and granted the
+migration user on it, and the journal schema is set (or made the default), the next upgrade moves the tables there with
+a single `RENAME TABLE` before doing anything else. A dry run reports the move without making it. The upgrader
 refuses to run, and changes nothing, when:
 
 * the journal schema does not exist, or the migration user has no privileges on it, or
@@ -334,7 +351,7 @@ Set the following necessary environment variables for the run:
 * `EXAMPLE_SCHEMA_HOST`: Address of your SQL server
 * `EXAMPLE_SCHEMA_NAME`: Name of your schema
 * `EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME`: Optional. Schema for the journal and checksum tables. Defaults to
-  `EXAMPLE_SCHEMA_NAME` with `_changes` added. See [Journal Schema](#journal-schema).
+  `EXAMPLE_SCHEMA_NAME`, the application schema. See [Journal Schema](#journal-schema).
 * `EXAMPLE_SCHEMA_JOURNAL_TABLE_NAME`: Optional. Name of the journal table. Defaults to `Patches`. See
   [Journal Schema](#journal-schema) before changing it on an existing database.
 * `EXAMPLE_SCHEMA_USER`: Username with which to access the target schema. Use a migration user as described in
@@ -459,22 +476,21 @@ local connection defaults:
 the migration grant before they reach a deployed database, create a local migration user as described in
 [Database Users](#database-users) and set `LOCAL_SQL_USER` to it.
 
-The upgrader never creates the [journal schema](#journal-schema), so create it once on the local server before the
-first run, for example as `root`:
+By default the journal is kept in `example`, so a fresh local server needs no setup beyond the `example` database.
+
+To try a separate [journal schema](#journal-schema) locally, as a deployed database would have, create it once, for
+example as `root`, then set `EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME=example_changes` in your environment. Both local scripts
+pass it through. A journal already in `example` is moved there on the next run.
 
 ```sql
 CREATE DATABASE IF NOT EXISTS `example_changes`;
 ```
 
-A local migration user set up as in [Database Users](#database-users) is already granted on it. If an earlier run left
-the journal in `example`, the next run moves it there.
+A local migration user set up as in [Database Users](#database-users) is already granted on it.
 
-Alternatively, set `EXAMPLE_SCHEMA_JOURNAL_SCHEMA_NAME=example` in your environment to keep the journal in the
-application schema, as before the journal schema was added. Both local scripts pass it through. This needs no extra
-schema, but the local layout then differs from a deployed one, so the move and the separate journal grant are not
-exercised locally.
 Do not switch an existing local database back and forth between the two settings. Going from `example_changes` back to
-`example` is not moved for you, and the upgrader refuses to run, as described in [Journal Schema](#journal-schema).
+`example` is not moved for you, and the upgrader refuses to run, as described in [Journal Schema](#journal-schema). A
+local database that an earlier run journaled in `example_changes` keeps working with the setting above.
 
 TLS defaults to `Required`, as for a deployed database. If your local server has no TLS set up, set
 `EXAMPLE_SCHEMA_SSL_MODE=Preferred` (or `None`) in your environment before running the local scripts.
